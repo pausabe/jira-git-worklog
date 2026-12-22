@@ -176,6 +176,8 @@ export const api = {
   me: () => req<MeResponse>('/api/me'),
   getConfig: () => req<Config>('/api/config'),
   saveConfig: (config: Config) => req<Config>('/api/config', { method: 'PUT', body: JSON.stringify(config) }),
+  addHoliday: (date: string) => req<Config>('/api/holidays', { method: 'POST', body: JSON.stringify({ date }) }),
+  removeHoliday: (date: string) => req<Config>('/api/holidays', { method: 'DELETE', body: JSON.stringify({ date }) }),
   preview: (person: string, from: string, to: string) =>
     req<PreviewResponse>('/api/preview', { method: 'POST', body: JSON.stringify({ person, from, to }) }),
   impute: (person: string, plan: Plan) =>

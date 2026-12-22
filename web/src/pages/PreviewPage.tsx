@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { useMutation, useQuery } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   api,
   secondsToHours,
   type CommitInfo,
+  type Config,
   type LoggedDayEntry,
   type Plan,
   type ImputeResult,
@@ -37,6 +38,17 @@ function lastDayOf(ym: string): string {
   return `${ym}-${String(day).padStart(2, '0')}`;
 }
 
+const WEEKDAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+
+/** The configured workday for a date: a seasonal period if one holds it, else the default. */
+function workdaySecondsOf(config: Config | undefined, dateStr: string): number {
+  const mmdd = dateStr.slice(5);
+  for (const s of config?.workday.seasonal ?? []) {
+    if (s.from <= mmdd && mmdd <= s.to) return Math.round(s.hours * 3600);
+  }
+  return Math.round((config?.workday.defaultHours ?? 8) * 3600);
+}
+
 function daySeconds(day: Plan['days'][number]): number {
   return day.entries.reduce((sum, e) => sum + e.seconds, 0);
 }
@@ -61,6 +73,7 @@ function remainingSeconds(day: Plan['days'][number], loggedSeconds: number): num
 }
 
 export function PreviewPage() {
+  const qc = useQueryClient();
   const config = useQuery({ queryKey: ['config'], queryFn: api.getConfig });
   const people = config.data?.people ?? [];
   const defaultPerson = people.find((p) => p.default)?.id ?? people[0]?.id ?? '';
@@ -85,6 +98,9 @@ export function PreviewPage() {
   const [savingEntry, setSavingEntry] = useState<Set<string>>(new Set());
   const [deletingEntry, setDeletingEntry] = useState<Set<string>>(new Set());
   const [entryErrors, setEntryErrors] = useState<Record<string, string>>({});
+  const [dayOffBusy, setDayOffBusy] = useState<Set<string>>(new Set());
+  // A generated day as it was before being marked as a day off, to put it back on undo.
+  const [beforeDayOff, setBeforeDayOff] = useState<Record<string, Plan['days'][number]>>({});
 
   const activePerson = person || defaultPerson;
 
@@ -120,22 +136,12 @@ export function PreviewPage() {
     for (const h of config.data?.holidays ?? []) {
       for (const d of eachDayInRange(h.from, h.to)) holidaySet.add(d);
     }
-    const seasonal = config.data?.workday.seasonal ?? [];
-    const defaultSeconds = Math.round((config.data?.workday.defaultHours ?? 8) * 3600);
-    const workdaySecondsFor = (dateStr: string): number => {
-      const mmdd = dateStr.slice(5);
-      for (const s of seasonal) {
-        if (s.from <= mmdd && mmdd <= s.to) return Math.round(s.hours * 3600);
-      }
-      return defaultSeconds;
-    };
 
     const result: Plan['days'] = [];
     const [fy, fm, fd] = from.split('-').map(Number);
     const [ty, tm, td] = to.split('-').map(Number);
     let d = new Date(fy!, fm! - 1, fd!);
     const end = new Date(ty!, tm! - 1, td!);
-    const names = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
     while (d <= end) {
       const dow = d.getDay();
       if (dow !== 0 && dow !== 6) {
@@ -147,11 +153,11 @@ export function PreviewPage() {
         // Same rule as the server's buildPlan: Factorial shrinks the workday,
         // and a workday shrunk to nothing is a day off.
         const off = isHoliday ? undefined : timeOff.data?.days[dateStr];
-        const workdaySeconds = isHoliday ? 0 : Math.max(0, workdaySecondsFor(dateStr) - (off?.secondsOff ?? 0));
+        const workdaySeconds = isHoliday ? 0 : Math.max(0, workdaySecondsOf(config.data, dateStr) - (off?.secondsOff ?? 0));
         const isDayOff = isHoliday || (off !== undefined && workdaySeconds === 0);
         result.push({
           date: dateStr,
-          weekday: isDayOff ? 'Holiday' : names[dow]!,
+          weekday: isDayOff ? 'Holiday' : WEEKDAY_NAMES[dow]!,
           workdaySeconds,
           entries: [],
           warnings: (off?.pending ?? []).map((type) => `Time off pending approval in Factorial: ${type}. Planned as a working day.`),
@@ -358,6 +364,57 @@ export function PreviewPage() {
     () => (plan ? plan.days.reduce((s, d) => s + daySeconds(d), 0) : 0),
     [plan],
   );
+
+  /** Days marked as holidays in config.yaml (Factorial's days off are not here). */
+  const configHolidays = useMemo(() => {
+    const set = new Set<string>();
+    for (const h of config.data?.holidays ?? []) for (const d of eachDayInRange(h.from, h.to)) set.add(d);
+    return set;
+  }, [config.data]);
+
+  /**
+   * Marks a day as a holiday (or takes it back) in config.yaml. Without a plan the
+   * skeleton follows the saved config; a generated plan is changed in place so
+   * nothing has to be collected again.
+   */
+  async function setDayOff(date: string, off: boolean) {
+    setDayOffBusy((prev) => new Set(prev).add(date));
+    setDayErrors((prev) => {
+      const { [date]: _, ...rest } = prev;
+      return rest;
+    });
+    const original = plan?.days.find((d) => d.date === date);
+    try {
+      const saved = off ? await api.addHoliday(date) : await api.removeHoliday(date);
+      qc.setQueryData(['config'], saved);
+      if (off && original) setBeforeDayOff((b) => ({ ...b, [date]: original }));
+      setPlan((prev) => {
+        if (!prev) return prev;
+        const next = structuredClone(prev);
+        const idx = next.days.findIndex((d) => d.date === date);
+        if (idx < 0) return prev;
+        if (off) {
+          next.days[idx] = { ...next.days[idx]!, weekday: 'Holiday', workdaySeconds: 0, entries: [], warnings: [] };
+        } else {
+          const [y, m, d] = date.split('-').map(Number);
+          next.days[idx] = beforeDayOff[date] ?? {
+            ...next.days[idx]!,
+            weekday: WEEKDAY_NAMES[new Date(y!, m! - 1, d!).getDay()]!,
+            workdaySeconds: workdaySecondsOf(saved, date),
+          };
+        }
+        return next;
+      });
+    } catch (err) {
+      setDayErrors((prev) => ({ ...prev, [date]: (err as Error).message }));
+    } finally {
+      setDayOffBusy((prev) => {
+        const s = new Set(prev);
+        s.delete(date);
+        return s;
+      });
+    }
+  }
 
   // Day-scoped edits are keyed by date, never by array index: the rendered list
   // can be filtered ("only pending"), so a positional index would hit another day.
@@ -647,7 +704,20 @@ export function PreviewPage() {
                   )}
                 </strong>
                 {isHoliday ? (
-                  <span className="muted" style={{ fontSize: '0.85em' }}>{day.timeOff?.join(' · ') ?? 'day off'}</span>
+                  <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <span className="muted" style={{ fontSize: '0.85em' }}>{day.timeOff?.join(' · ') ?? 'day off'}</span>
+                    {configHolidays.has(day.date) && (
+                      <button
+                        className="ghost"
+                        disabled={collecting || dayOffBusy.has(day.date)}
+                        title="Remove this day from the holidays in Config"
+                        onClick={() => setDayOff(day.date, false)}
+                        style={{ padding: '2px 8px', fontSize: '0.8em' }}
+                      >
+                        {dayOffBusy.has(day.date) ? '…' : 'Not a day off'}
+                      </button>
+                    )}
+                  </span>
                 ) : (
                 <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                   <span
@@ -661,6 +731,17 @@ export function PreviewPage() {
                     <span title={`${secondsToHours(pendingTotal)} new entries will be logged when you press Log day`}>
                       {`+${secondsToHours(pendingTotal)}`}
                     </span>
+                  )}
+                  {loggedTotal === 0 && (
+                    <button
+                      className="ghost"
+                      disabled={collecting || dayOffBusy.has(day.date) || dayLoading.has(day.date)}
+                      title="Mark this day as a holiday: it is saved in Config › Holidays and nothing is logged for it"
+                      onClick={() => setDayOff(day.date, true)}
+                      style={{ padding: '2px 8px', fontSize: '0.8em' }}
+                    >
+                      {dayOffBusy.has(day.date) ? '…' : '🏖 Day off'}
+                    </button>
                   )}
                   <button
                     className="ghost"

@@ -9,6 +9,7 @@ import { JiraClient } from './clients/jira.js';
 import { GithubClient } from './clients/github.js';
 import { collectCommits } from './core/collect.js';
 import { localDay } from './core/dates.js';
+import { addHoliday, removeHoliday } from './core/holidays.js';
 import { FactorialClient } from './clients/factorial.js';
 import { buildPlan, workdaySecondsFor } from './core/distribute.js';
 import { resolveDaysOff, timeOffViolation, type DayOff } from './core/timeoff.js';
@@ -104,6 +105,30 @@ app.put('/api/config', async (req, reply) => {
     return { error: 'Invalid config', issues: parsed.error.issues };
   }
   return saveConfig(env.configPath, parsed.data);
+});
+
+// Marks one day as a holiday (or takes it back) from the Worklog page, saved in
+// config.yaml next to the ranges set on the Config page.
+const HolidayBody = z.object({ date: DateStr });
+
+app.post('/api/holidays', async (req, reply) => {
+  const parsed = HolidayBody.safeParse(req.body);
+  if (!parsed.success) {
+    reply.code(400);
+    return { error: 'Invalid parameters', issues: parsed.error.issues };
+  }
+  const config = await loadConfig(env.configPath);
+  return saveConfig(env.configPath, { ...config, holidays: addHoliday(config.holidays, parsed.data.date) });
+});
+
+app.delete('/api/holidays', async (req, reply) => {
+  const parsed = HolidayBody.safeParse(req.body);
+  if (!parsed.success) {
+    reply.code(400);
+    return { error: 'Invalid parameters', issues: parsed.error.issues };
+  }
+  const config = await loadConfig(env.configPath);
+  return saveConfig(env.configPath, { ...config, holidays: removeHoliday(config.holidays, parsed.data.date) });
 });
 
 const PreviewBody = z.object({
